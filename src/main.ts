@@ -3,10 +3,11 @@
  * HTTP:  tsx main.ts            (Streamable HTTP on PORT, default 3001)
  * stdio: tsx main.ts --stdio
  *
- * HTTP path runs the EntraID auth middleware (AUTH_MODE=strict for production,
- * dev locally) and threads the resolved caller into each per-request server.
- * stdio is a local, single-trusted-user transport (Claude Desktop): it uses a
- * dev caller — do NOT expose stdio to untrusted multi-tenant use.
+ * Auth is delegated to the Spring Boot backend (SPRING_API_BASE). The
+ * Authorization header from the MCP caller is forwarded on each tool call.
+ * stdio is a local, single-trusted-user transport (Claude Desktop): no
+ * Authorization header is forwarded — the Spring backend falls back to
+ * its dev-mode scopes when AUTH_MODE=dev.
  */
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -14,30 +15,17 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import cors from "cors";
 import type { Request, Response } from "express";
 import { createServer } from "./server.ts";
-import { authorize } from "./auth/policy.ts";
-import { createAuthMiddleware, devCaller, resolveAuthMode } from "./auth/middleware.ts";
 
 export async function startStreamableHTTPServer(): Promise<void> {
   const port = parseInt(process.env.PORT ?? "3001", 10);
-  const mode = resolveAuthMode();
-  const authMiddleware = createAuthMiddleware(); // throws in strict mode if EntraID config absent
-
   const app = createMcpExpressApp({ host: "0.0.0.0" });
-  // Tighten CORS for production: set CORS_ORIGINS to a comma-separated allowlist.
-  // Falls back to permissive only when unset (local dev convenience).
+
   const origins = process.env.CORS_ORIGINS?.split(",").map((o) => o.trim()).filter(Boolean);
   app.use(cors(origins && origins.length ? { origin: origins } : {}));
 
-  app.all("/mcp", authMiddleware, async (req: Request, res: Response) => {
-    // The middleware sets req.caller (a verified EntraID identity in strict mode,
-    // or the synthetic dev caller in dev mode). If it is somehow unset, DENY —
-    // never fall back to a privileged identity inside the request path.
-    if (!req.caller) {
-      res.status(401).json({ error: { code: "UNAUTHENTICATED", message: "Authentication failed" } });
-      return;
-    }
-    const authz = authorize(req.caller);
-    const server = createServer(authz);
+  app.all("/mcp", async (req: Request, res: Response) => {
+    const authHeader = req.header("authorization") ?? null;
+    const server = createServer(authHeader);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 
     res.on("close", () => {
@@ -65,7 +53,8 @@ export async function startStreamableHTTPServer(): Promise<void> {
       console.error("Failed to start server:", err);
       process.exit(1);
     }
-    console.log(`KYC Origination Inspector MCP server on http://localhost:${port}/mcp (auth: ${mode})`);
+    console.log(`KYC Origination Inspector MCP server on http://localhost:${port}/mcp`);
+    console.log(`Spring backend: ${process.env.SPRING_API_BASE ?? "http://localhost:8080"}`);
   });
 
   const shutdown = () => {
@@ -77,8 +66,7 @@ export async function startStreamableHTTPServer(): Promise<void> {
 }
 
 export async function startStdioServer(): Promise<void> {
-  // Local, single-trusted-user transport. Uses a dev caller.
-  await createServer(authorize(devCaller())).connect(new StdioServerTransport());
+  await createServer(null).connect(new StdioServerTransport());
 }
 
 async function main() {

@@ -2,14 +2,13 @@
  * @file MCP server for the KYC Origination Inspector app (POD InC — Identity & Customer).
  *
  * Tools (all share one UI resource):
- *   - search_originations:     filtered list of origination workflows (master view)
- *   - get_origination_workflow: full state of one workflow (detail view)
- *   - explain_decision:        walk the DMN rule path that produced the decision
+ *   - search_originations:      filtered list of origination workflows (master view)
+ *   - get_origination_workflow:  full state of one workflow (detail view)
+ *   - explain_decision:          walk the DMN rule path that produced the decision
  *
- * AUTHZ: createServer takes an Authz (resolved by auth/middleware from an EntraID
- * token, or a dev caller locally). Every tool checks `kyc.read`; customer PII is
- * redacted for callers without `kyc.pii.read`. See auth/ and docs/security/entra-auth.md.
- *
+ * Data comes from the Spring Boot backend (SPRING_API_BASE env). Auth is delegated:
+ * the Authorization header from the MCP caller is forwarded on every API call; the
+ * Spring service validates the EntraID token and enforces scope/PII policy.
  */
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -17,28 +16,46 @@ import type { CallToolResult, ReadResourceResult } from "@modelcontextprotocol/s
 import { z } from "zod";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { summarize, evaluateDecision } from "./domain.ts";
-import type { OriginationSummary, OriginationWorkflow } from "./shared/types.ts";
-import { authorize, applyPii, type Authz } from "./auth/policy.ts";
-import { devCaller } from "./auth/middleware.ts";
-import { loadWorkflows } from "./repo/kycRepository.ts";
-
-async function getWorkflows(): Promise<{ data: OriginationWorkflow[]; source: "db" }> {
-  return { data: await loadWorkflows(), source: "db" };
-}
+import type { OriginationSummary, OriginationWorkflow, DecisionTrace } from "./shared/types.ts";
 
 const DIST_DIR = path.join(import.meta.dirname, "..", "dist");
-
 const RESOURCE_URI = "ui://kyc-origination-inspector/mcp-app.html";
+const SPRING_API = (process.env.SPRING_API_BASE ?? "http://localhost:8080").replace(/\/$/, "");
 
-function denied(): CallToolResult {
-  return {
-    content: [{ type: "text", text: "Access denied: caller lacks the `kyc.read` scope." }],
-    isError: true,
-  };
+// ---- Spring API client -------------------------------------------------------
+
+interface ApiOk<T> { ok: true; data: T }
+interface ApiErr  { ok: false; status: number; message: string }
+type ApiResult<T> = ApiOk<T> | ApiErr;
+
+async function apiGet<T>(endpoint: string, authHeader: string | null): Promise<ApiResult<T>> {
+  const headers: HeadersInit = { "Accept": "application/json" };
+  if (authHeader) (headers as Record<string, string>)["Authorization"] = authHeader;
+  let res: Response;
+  try {
+    res = await fetch(`${SPRING_API}${endpoint}`, { headers });
+  } catch (e) {
+    return { ok: false, status: 503, message: `Backend unreachable: ${(e as Error).message}` };
+  }
+  const body = await res.json() as Record<string, unknown>;
+  if (!res.ok) {
+    const err = (body?.error ?? {}) as Record<string, unknown>;
+    return { ok: false, status: res.status, message: String(err.message ?? `HTTP ${res.status}`) };
+  }
+  return { ok: true, data: body.data as T };
 }
 
-export function createServer(authz: Authz = authorize(devCaller())): McpServer {
+function forbidden(): CallToolResult {
+  return { content: [{ type: "text", text: "Access denied: caller lacks the `kyc.read` scope." }], isError: true };
+}
+
+function apiError(result: ApiErr): CallToolResult {
+  return { content: [{ type: "text", text: `Error (${result.status}): ${result.message}` }], isError: true };
+}
+
+// ---- Server factory ----------------------------------------------------------
+
+export function createServer(authHeader: string | null = null): McpServer {
   const server = new McpServer({ name: "KYC Origination Inspector", version: "0.1.0" });
 
   // --- Tool 1: search/list originations ---------------------------------
@@ -59,15 +76,21 @@ export function createServer(authz: Authz = authorize(devCaller())): McpServer {
       _meta: { ui: { resourceUri: RESOURCE_URI } },
     },
     async ({ tenant, channel, status }): Promise<CallToolResult> => {
-      if (!authz.canRead) return denied();
-      const { data, source } = await getWorkflows();
-      const results: OriginationSummary[] = data.filter(
-        (w) =>
-          (!tenant || w.tenant === tenant) &&
-          (!channel || w.channel === channel) &&
-          (!status || w.kycStatus === status),
-      ).map(summarize);
+      const params = new URLSearchParams();
+      if (tenant)  params.set("tenant", tenant);
+      if (channel) params.set("channel", channel);
+      if (status)  params.set("status", status);
 
+      const result = await apiGet<OriginationSummary[]>(
+        `/api/originations?${params.toString()}`,
+        authHeader,
+      );
+
+      if (!result.ok) {
+        return result.status === 403 ? forbidden() : apiError(result);
+      }
+
+      const results = result.data;
       const summaryText =
         results.length === 0
           ? "No originations match those filters."
@@ -78,7 +101,7 @@ export function createServer(authz: Authz = authorize(devCaller())): McpServer {
 
       return {
         content: [{ type: "text", text: summaryText }],
-        structuredContent: { view: "list", filters: { tenant, channel, status }, results, source },
+        structuredContent: { view: "list", filters: { tenant, channel, status }, results, source: "db" },
       };
     },
   );
@@ -94,16 +117,20 @@ export function createServer(authz: Authz = authorize(devCaller())): McpServer {
       _meta: { ui: { resourceUri: RESOURCE_URI } },
     },
     async ({ workflowId }): Promise<CallToolResult> => {
-      if (!authz.canRead) return denied();
-      const { data, source } = await getWorkflows();
-      const found = data.find((w) => w.workflowId === workflowId);
-      if (!found) {
-        return {
-          content: [{ type: "text", text: `No origination found with id "${workflowId}". Try search_originations.` }],
-          isError: true,
-        };
+      const result = await apiGet<OriginationWorkflow>(
+        `/api/originations/${encodeURIComponent(workflowId)}`,
+        authHeader,
+      );
+
+      if (!result.ok) {
+        if (result.status === 403) return forbidden();
+        if (result.status === 404) {
+          return { content: [{ type: "text", text: `No origination found with id "${workflowId}". Try search_originations.` }], isError: true };
+        }
+        return apiError(result);
       }
-      const wf = applyPii(found, authz.piiTier);
+
+      const wf = result.data;
       const done = wf.steps.filter((s) => s.status === "CAPTURED" || s.status === "VERIFIED").length;
       const summaryText =
         `Origination ${wf.workflowId} [${wf.tenant}/${wf.channel}] — status ${wf.kycStatus}. ` +
@@ -112,7 +139,7 @@ export function createServer(authz: Authz = authorize(devCaller())): McpServer {
 
       return {
         content: [{ type: "text", text: summaryText }],
-        structuredContent: { view: "detail", workflow: wf, source },
+        structuredContent: { view: "detail", workflow: wf, source: "db" },
       };
     },
   );
@@ -128,16 +155,20 @@ export function createServer(authz: Authz = authorize(devCaller())): McpServer {
       _meta: { ui: { resourceUri: RESOURCE_URI } },
     },
     async ({ workflowId }): Promise<CallToolResult> => {
-      if (!authz.canRead) return denied();
-      const { data, source } = await getWorkflows();
-      const wf = data.find((w) => w.workflowId === workflowId);
-      if (!wf) {
-        return {
-          content: [{ type: "text", text: `No origination found with id "${workflowId}". Try search_originations.` }],
-          isError: true,
-        };
+      const result = await apiGet<DecisionTrace>(
+        `/api/originations/${encodeURIComponent(workflowId)}/decision`,
+        authHeader,
+      );
+
+      if (!result.ok) {
+        if (result.status === 403) return forbidden();
+        if (result.status === 404) {
+          return { content: [{ type: "text", text: `No origination found with id "${workflowId}". Try search_originations.` }], isError: true };
+        }
+        return apiError(result);
       }
-      const trace = evaluateDecision(wf);
+
+      const trace = result.data;
       const matched = trace.rules.find((r) => r.outcome === "MATCHED");
       const inputsText = trace.inputs.map((i) => `  ${i.label}: ${i.value}`).join("\n");
       const summaryText =
@@ -147,7 +178,7 @@ export function createServer(authz: Authz = authorize(devCaller())): McpServer {
 
       return {
         content: [{ type: "text", text: summaryText }],
-        structuredContent: { view: "decision", trace, source },
+        structuredContent: { view: "decision", trace, source: "db" },
       };
     },
   );
