@@ -1,0 +1,48 @@
+:root {
+  color-scheme: light dark;
+
+  /* Host style-variable fallbacks (host may override these via context). */
+  --color-text-primary: light-dark(#10151f, #eef2f8);
+  --color-text-secondary: light-dark(#5b6675, #9aa6b6);
+  --color-background-primary: light-dark(#ffffff, #0f1318);
+  --color-background-secondary: light-dark(#f6f8fb, #161b22);
+  --color-border: light-dark(#e3e8ef, #2a313b);
+  --border-radius-md: 10px;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif, 'Apple Color Emoji';
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  --font-text-md-size: 0.9375rem;
+  --font-text-md-line-height: 1.5;
+
+  --spacing-xs: 0.25rem;
+  --spacing-sm: 0.5rem;
+  --spacing-md: 1rem;
+  --spacing-lg: 1.5rem;
+
+  /* Brand accent (GoTyme-leaning). */
+  --color-accent: light-dark(#0a7d5a, #2dd4a7);
+  --color-text-on-accent: #ffffff;
+
+  /* Status palette */
+  --ok: light-dark(#0a7d5a, #34d399);
+  --ok-bg: light-dark(#e7f6ef, #0e2a22);
+  --warn: light-dark(#b45309, #fbbf24);
+  --warn-bg: light-dark(#fdf2e3, #2c2410);
+  --bad: light-dark(#b91c1c, #f87171);
+  --bad-bg: light-dark(#fdeaea, #2c1414);
+  --idle: light-dark(#64748b, #8a98a8);
+  --idle-bg: light-dark(#eef1f5, #1b212a);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--font-text-md-size);
+  line-height: var(--font-text-md-line-height);
+  color: var(--color-text-primary);
+  background: transparent;
+}
+
+code, pre, kbd { font-family: var(--font-mono); }
+button { font-family: inherit; }
